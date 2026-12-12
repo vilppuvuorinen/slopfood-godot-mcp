@@ -1,20 +1,32 @@
 name: CI
 
-# Runs on main pushes and workflow_dispatch: `make static` plus e2e across every
-# supported Godot minor line, including dev/beta/rc. Every green run then
-# republishes the staged dist/ binaries as the rolling `latest` release.
+# Runs on main pushes, workflow_dispatch, and a weekly schedule: `make static`
+# plus e2e across every supported Godot minor line, including dev/beta/rc. Green
+# pushes and manual runs republish the staged dist/ binaries as the rolling
+# `latest` release by default; uncheck `release` on a manual run, or wait for the
+# weekly run, to test new Godot builds without cutting a release.
 
 on:
   push:
     branches: [main]
+  # Uncheck `release` to run the same probe as the schedule without publishing.
   workflow_dispatch:
+    inputs:
+      release:
+        description: Publish the rolling `latest` release
+        type: boolean
+        default: true
+  # Weekly probe for new Godot patch/dev builds; `release` is skipped below.
+  schedule:
+    - cron: "17 4 * * 1"
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  # Pushes supersede each other; a manual release is never cancelled.
+  # Pushes supersede each other; manual and scheduled runs are never cancelled
+  # by another non-push run (a push does still cancel an in-flight probe).
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
@@ -247,9 +259,13 @@ jobs:
           go test -race -parallel 2 -count=1 ./...
 
   # Rolling release: publicizes the dist/ files the build job already produced.
-  # Runs on any green run (main pushes and manual dispatches alike) and replaces
-  # the single `latest` release each time; never compiles.
+  # Runs on green main pushes and manual dispatches that request it, replacing
+  # the single `latest` release each time; never compiles, never runs on a
+  # schedule, and is skipped by a manual probe run.
   release:
+    # Push always publishes; a manual run publishes unless the box is unchecked;
+    # a scheduled run is a compatibility probe only and never publishes.
+    if: github.event_name == 'push' || inputs.release
     needs: [build, e2e, e2e-windows, e2e-macos]
     runs-on: ubuntu-latest
     concurrency:
