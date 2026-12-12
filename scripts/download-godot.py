@@ -19,10 +19,10 @@ upgrade in place. With no subcommand, "install" runs with the default manifest.
 
 An entry may be just a minor (e.g. "4.7"): the release to install is resolved
 from the godot-builds release manifests. Within a minor line a stable release is
-preferred when one exists; otherwise the release with the newest release_date
-wins. A release whose manifest lacks the engine asset for the target GODOT_OS
-(or the export templates when GODOT_TEMPLATES=1) is skipped, because a tag can
-be published before every platform build finishes uploading. The manifests live
+preferred when one is installable; otherwise the newest release_date wins. A
+release whose manifest lacks the engine asset for the target GODOT_OS (or the
+export templates when GODOT_TEMPLATES=1) is skipped, because a tag can be
+published before every platform build finishes uploading. The manifests live
 in the godot-builds repository, which is shallow-cloned
 once into <builds-dir> (a few MB) and refreshed on later runs, so no GitHub API
 and no token are involved. Because a manifest is committed while its release is
@@ -84,7 +84,8 @@ Environment overrides:
                        (default: <GODOT_DIR>/godot/export_templates)
   GODOT_REPO           GitHub "owner/repo" to download from
                        (default: godotengine/godot-builds)
-  GODOT_ARCH           Linux architecture (default: x86_64)
+  GODOT_ARCH           engine architecture (default: x86_64; macOS defaults
+                       to the host architecture for 4.8+ per-arch bundles)
   GODOT_FORCE          set to 1 to redownload entries that are already
                        unpacked
 """
@@ -94,6 +95,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -125,8 +127,10 @@ def info(message):
 class OSProfile:
     """Per-platform asset, binary, and template defaults."""
 
-    # Asset-name fragment, e.g. "linux.{arch}" or "win64.exe".
-    asset_platform: str
+    # Ordered asset-name fragments, e.g. "linux.{arch}" or "win64.exe". The
+    # first one present in a release manifest wins; the first is the fallback
+    # when no manifest is available.
+    asset_platforms: tuple[str, ...]
     binary_platform: str
     binary_glob: str
     stale_glob: str
@@ -135,14 +139,14 @@ class OSProfile:
 
 OS_PROFILES = {
     "linux": OSProfile(
-        asset_platform="linux.{arch}",
+        asset_platforms=("linux.{arch}",),
         binary_platform="linux.{arch}",
         binary_glob="Godot_v*_linux.*",
         stale_glob="Godot_v*_linux.{arch}",
         template_glob="templates/version.txt templates/linux_*",
     ),
     "windows": OSProfile(
-        asset_platform="win64.exe",
+        asset_platforms=("win64.exe",),
         binary_platform="win64",
         # Console build: its stdout survives a pipe.
         binary_glob="Godot_v*_win64_console.exe",
@@ -150,7 +154,10 @@ OS_PROFILES = {
         template_glob="templates/version.txt templates/windows_*",
     ),
     "macos": OSProfile(
-        asset_platform="macos.universal",
+        # Up to 4.7 the editor ships as a universal bundle; 4.8 split it into
+        # per-architecture zips, so prefer universal and fall back to the host
+        # slice.
+        asset_platforms=("macos.universal", "macos.{arch}"),
         binary_platform="macos.universal",
         # The macOS editor unpacks to a Godot.app bundle; the engine executable
         # lives inside Contents/MacOS (see internal/godot.engineGlobs).
@@ -191,6 +198,14 @@ def load_config(manifest=None):
     )
     builds_dir = os.environ.get("GODOT_BUILDS_DIR") or (out_dir / "godot-builds")
     target_os = os.environ.get("GODOT_OS") or "linux"
+    arch = os.environ.get("GODOT_ARCH")
+    if not arch:
+        # Linux has a single x86_64 default; macOS 4.8+ publishes per-arch
+        # bundles, so default to the host slice there.
+        arch = "x86_64"
+        if target_os == "macos":
+            machine = platform.machine().lower()
+            arch = "arm64" if machine == "aarch64" else machine or arch
     template_files = os.environ.get("GODOT_TEMPLATE_FILES")
     if template_files is None:
         # Default to the target OS's templates; override for cross-platform.
@@ -200,7 +215,7 @@ def load_config(manifest=None):
         manifest=str(DEFAULT_MANIFEST) if manifest is None else manifest,
         out_dir=out_dir,
         repo=os.environ.get("GODOT_REPO") or "godotengine/godot-builds",
-        arch=os.environ.get("GODOT_ARCH") or "x86_64",
+        arch=arch,
         os=target_os,
         force=os.environ.get("GODOT_FORCE") or "0",
         verify=os.environ.get("GODOT_VERIFY") or "1",
@@ -345,7 +360,7 @@ def release_has_assets(release, version, config):
     """
     if release is None:
         return True
-    if not manifest_checksum(release, engine_asset_name(version, config)):
+    if not manifest_checksum(release, engine_asset_name(version, config, release)):
         return False
     if config.download_templates == "1" and not manifest_checksum(
         release, templates_asset_name(version)
@@ -385,9 +400,9 @@ def asset_published(url):
         return True
 
 
-def release_assets_live(version, config):
+def release_assets_live(version, config, release=None):
     """Return whether a release's needed assets are downloadable right now."""
-    assets = [engine_asset_name(version, config)]
+    assets = [engine_asset_name(version, config, release)]
     if config.download_templates == "1":
         assets.append(templates_asset_name(version))
     return all(
@@ -413,16 +428,18 @@ def resolve_latest_release(minor, config):
         manifest = load_release_manifest(tag, config)
         date = int(manifest.get("release_date") or 0) if manifest else 0
         records.append((tag, date, tag.endswith("-stable"), manifest))
-    stables = [record for record in records if record[2]]
+    # Prefer a stable release, but keep pre-releases behind it as fallbacks:
+    # a stable tag whose platform build is missing or still uploading must not
+    # hide an older release that can actually be installed.
     ordered = sorted(
-        stables or records,
-        key=lambda record: (record[1], release_sort_key(record[0])),
+        records,
+        key=lambda record: (record[2], record[1], release_sort_key(record[0])),
         reverse=True,
     )
     for tag, _, _, manifest in ordered:
         if not release_has_assets(manifest, tag, config):
             continue
-        if not release_assets_live(tag, config):
+        if not release_assets_live(tag, config, manifest):
             info("release %s is not published yet; skipping" % tag)
             continue
         return tag
@@ -471,11 +488,32 @@ def list_minors(lower, config, stable_only=False):
     ]
 
 
-def engine_asset_name(version, config):
-    """Return the engine zip asset name for a release tag and target OS."""
+def engine_asset_names(version, config):
+    """Return the engine zip asset names for a release tag, best first."""
     profile = os_profile(config)
-    platform = profile.asset_platform.format(arch=config.arch)
-    return "Godot_v%s_%s.zip" % (version, platform)
+    return [
+        "Godot_v%s_%s.zip" % (version, platform_name.format(arch=config.arch))
+        for platform_name in profile.asset_platforms
+    ]
+
+
+def engine_asset_name(version, config, release=None):
+    """Return the engine zip asset to install for a release and target OS.
+
+    A platform may name several asset variants (macOS publishes a universal
+    bundle up to 4.7 and per-architecture zips from 4.8). Prefer the first
+    variant that the release manifest lists, so a release only carrying an
+    arch-specific bundle is still installable. Without a manifest, use the
+    first variant.
+    """
+    names = engine_asset_names(version, config)
+    if release is None and len(names) > 1:
+        release = load_release_manifest(version, config)
+    if release is not None:
+        for name in names:
+            if manifest_checksum(release, name):
+                return name
+    return names[0]
 
 
 def engine_binary_glob(config):
@@ -606,8 +644,8 @@ def installed_binary(dest_dir, config):
     return dest_dir / name
 
 
-def install_build(minor, version, expected, config):
-    asset = engine_asset_name(version, config)
+def install_build(minor, version, expected, config, release=None):
+    asset = engine_asset_name(version, config, release)
     profile = os_profile(config)
     dest_dir = config.out_dir / minor
     url = "https://github.com/%s/releases/download/%s/%s" % (
@@ -691,9 +729,13 @@ def install_entry(minor, version, expected, templates_expected, config, source):
         and config.download_templates == "1"
         and not templates_expected
     )
-    if need_engine or need_templates:
+    # A platform with several asset variants needs the release manifest to
+    # pick the right one even when the checksum is already pinned.
+    need_asset_manifest = len(engine_asset_names(version, config)) > 1
+    release = None
+    if need_engine or need_templates or need_asset_manifest:
         release = load_release_manifest(version, config)
-        if release is None:
+        if release is None and (need_engine or need_templates):
             die(
                 "missing checksum for version '%s' in %s and no "
                 "release manifest for %s in %s (set GODOT_VERIFY=0 "
@@ -701,7 +743,7 @@ def install_entry(minor, version, expected, templates_expected, config, source):
             )
         if need_engine:
             expected = manifest_checksum(
-                release, engine_asset_name(version, config)
+                release, engine_asset_name(version, config, release)
             )
         if need_templates:
             templates_expected = manifest_checksum(
@@ -714,7 +756,7 @@ def install_entry(minor, version, expected, templates_expected, config, source):
             "(set GODOT_VERIFY=0 to skip)" % (version, source)
         )
 
-    install_build(minor, version, expected, config)
+    install_build(minor, version, expected, config, release)
 
     if config.download_templates == "1":
         if config.verify == "1" and not templates_expected:
